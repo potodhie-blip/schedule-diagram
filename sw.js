@@ -1,5 +1,5 @@
 // オフライン対応：開いたファイルを保存しておき、電波が無いときはそれを使う（ネット優先）
-const VERSION = 'sd-v4';
+const VERSION = 'sd-v5';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
