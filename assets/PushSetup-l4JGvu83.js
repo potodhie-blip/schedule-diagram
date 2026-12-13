@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-DH92r3Ae.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-CGl0XHnp.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（端末ごとに 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
