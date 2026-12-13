@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-B-E3zDyM.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-DMHdetH6.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（端末ごとに 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
@@ -16,10 +16,15 @@ export interface Sub {
 }
 export interface ItemRow {
   schedule_id: string; id: string;
-  data: { date?: unknown; start?: unknown; end?: unknown; title?: unknown; cautions?: unknown; todos?: unknown; assignee?: unknown };
+  data: { date?: unknown; start?: unknown; end?: unknown; title?: unknown; cautions?: unknown; todos?: unknown; assignee?: unknown; notify?: unknown };
 }
-export interface Member { user_id: string; schedule_id: string }
-export interface ScheduleRow { id: string; name: string }
+/** notify_name は「自分の担当名」（古いデータベースには無い） */
+export interface Member { user_id: string; schedule_id: string; notify_name?: string }
+/** notify_default は予定に指定がないときの扱い（古いデータベースには無い＝全員） */
+export interface ScheduleRow { id: string; name: string; notify_default?: string }
+export type NotifyRule = 'all' | 'assignee' | 'off';
+const RULES: NotifyRule[] = ['all', 'assignee', 'off'];
+const asRule = (v: unknown): NotifyRule | undefined => (RULES.includes(v as NotifyRule) ? (v as NotifyRule) : undefined);
 export interface Payload { title: string; body: string; tag: string; url: string; date?: string }
 export interface Note { sub: Sub; key: string; payload: Payload; ttl: number }
 
@@ -42,7 +47,7 @@ const DATE_RE = /^\\d{4}-\\d{2}-\\d{2}$/;
 const dayNum = (d: string) => Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10))) / 86_400_000;
 export const addDay = (d: string, n: number) => new Date((dayNum(d) + n) * 86_400_000).toISOString().slice(0, 10);
 
-interface Item { scheduleId: string; id: string; date: string; start: number; end: number; title: string; cautions: string[]; todos: { text: string; done: boolean }[] }
+interface Item { scheduleId: string; id: string; date: string; start: number; end: number; title: string; cautions: string[]; todos: { text: string; done: boolean }[]; assignee: string; notify?: NotifyRule }
 function toItem(r: ItemRow): Item | null {
   const d = r.data ?? {};
   if (typeof d.date !== 'string' || !DATE_RE.test(d.date)) return null;
@@ -51,7 +56,8 @@ function toItem(r: ItemRow): Item | null {
   const todos = Array.isArray(d.todos)
     ? d.todos.filter((t): t is { text: string; done: boolean } => !!t && typeof (t as { text?: unknown }).text === 'string').map((t) => ({ text: t.text, done: !!t.done }))
     : [];
-  return { scheduleId: r.schedule_id, id: r.id, date: d.date, start: d.start, end: d.end, title: d.title.trim() || '（名前なし）', cautions, todos };
+  const assignee = typeof d.assignee === 'string' ? d.assignee.trim() : '';
+  return { scheduleId: r.schedule_id, id: r.id, date: d.date, start: d.start, end: d.end, title: d.title.trim() || '（名前なし）', cautions, todos, assignee, notify: asRule(d.notify) };
 }
 
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
@@ -87,15 +93,30 @@ export function morningPayload(date: string, items: Item[]): Payload {
 }
 
 /** いま送るべき通知を選ぶ（送信済みは sent に \`\${購読id}|\${key}\` で入っている） */
+/**
+ * その予定を、この人（user）に知らせるか。
+ * 予定の指定 → なければスケジュールのきまり → それも無ければ全員。
+ * 「担当者だけ」は、担当欄と同じ担当名を選んだメンバーにだけ届く。担当欄が空、
+ * または誰もその担当名を選んでいないときは、届かない人が出ないよう全員に知らせる。
+ */
+export function shouldNotify(it: Item, userId: string, members: Member[], rule: NotifyRule | undefined): boolean {
+  const r = it.notify ?? rule ?? 'all';
+  if (r === 'off') return false;
+  if (r === 'all' || !it.assignee) return true;
+  const owners = members.filter((m) => m.schedule_id === it.scheduleId && (m.notify_name ?? '').trim() === it.assignee);
+  return owners.length === 0 || owners.some((m) => m.user_id === userId);
+}
+
 export function planNotifications(now: Date, subs: Sub[], members: Member[], schedules: ScheduleRow[], rows: ItemRow[], sent: Set<string>): Note[] {
   const items = rows.map(toItem).filter((x): x is Item => x !== null);
   const names = new Map(schedules.map((s) => [s.id, s.name]));
+  const rules = new Map(schedules.map((s) => [s.id, asRule(s.notify_default)]));
   const notes: Note[] = [];
   for (const sub of subs) {
     const mine = new Set(members.filter((m) => m.user_id === sub.user_id).map((m) => m.schedule_id));
     if (mine.size === 0) continue;
     const showName = mine.size > 1;
-    const my = items.filter((i) => mine.has(i.scheduleId)).sort((a, b) => a.date.localeCompare(b.date) || a.start - b.start);
+    const my = items.filter((i) => mine.has(i.scheduleId) && shouldNotify(i, sub.user_id, members, rules.get(i.scheduleId))).sort((a, b) => a.date.localeCompare(b.date) || a.start - b.start);
     const clock = localClock(now, sub.tz);
     const push = (key: string, payload: Payload, ttl: number) => { if (!sent.has(\`\${sub.id}|\${key}\`)) notes.push({ sub, key, payload, ttl }); };
 
@@ -253,10 +274,12 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     if (!isServer) return json({ error: 'unauthorized' }, 401);
     subs = await rest<Sub[]>(\`push_subscriptions?select=\${subCols}\`);
     if (subs.length === 0) return json({ sent: 0, failed: 0, removed: 0 });
-    const members = await rest<Member[]>(\`schedule_members?select=user_id,schedule_id&user_id=in.\${inList([...new Set(subs.map((s) => s.user_id))])}\`);
-    const sids = [...new Set(members.map((m) => m.schedule_id))];
+    const mineRows = await rest<Member[]>(\`schedule_members?select=user_id,schedule_id&user_id=in.\${inList([...new Set(subs.map((s) => s.user_id))])}\`);
+    const sids = [...new Set(mineRows.map((m) => m.schedule_id))];
     if (sids.length === 0) return json({ sent: 0, failed: 0, removed: 0 });
-    const schedules = await rest<ScheduleRow[]>(\`schedules?select=id,name&id=in.\${inList(sids)}\`);
+    // 「担当者だけ」を決めるため、通知を受け取らない人も含めてメンバー全員の担当名を読む
+    const members = await rest<Member[]>(\`schedule_members?select=*&schedule_id=in.\${inList(sids)}\`);
+    const schedules = await rest<ScheduleRow[]>(\`schedules?select=*&id=in.\${inList(sids)}\`);
     const rows = await rest<ItemRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.item&deleted=eq.false&schedule_id=in.\${inList(sids)}&data->>date=in.\${inList(datesToLoad(now, subs))}\`);
     const since = new Date(now.getTime() - 2 * 86_400_000).toISOString();
     const log = await rest<{ subscription_id: string; key: string }[]>(\`push_log?select=subscription_id,key&subscription_id=in.\${inList(subs.map((s) => s.id))}&sent_at=gte.\${encodeURIComponent(since)}\`);
