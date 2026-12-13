@@ -1,7 +1,7 @@
-import{n as e,t}from"./index-JY84v-TC.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-CqkfpfOX.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
-// ・POST（定時実行から）       … 予定の前（端末ごとに 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
+// ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
 // ・POST {test:true}（画面から）… ログイン中の人の端末に、テスト通知を1つ送る
 //
 // 必要な設定（Edge Functions → Secrets）
@@ -16,12 +16,12 @@ export interface Sub {
 }
 export interface ItemRow {
   schedule_id: string; id: string;
-  data: { date?: unknown; start?: unknown; end?: unknown; title?: unknown; cautions?: unknown; todos?: unknown; assignee?: unknown; notify?: unknown };
+  data: { date?: unknown; start?: unknown; end?: unknown; title?: unknown; cautions?: unknown; todos?: unknown; assignee?: unknown; notify?: unknown; remind?: unknown; morning?: unknown };
 }
 /** notify_name は「自分の担当名」（古いデータベースには無い） */
 export interface Member { user_id: string; schedule_id: string; notify_name?: string }
-/** notify_default は予定に指定がないときの扱い（古いデータベースには無い＝全員） */
-export interface ScheduleRow { id: string; name: string; notify_default?: string }
+/** notify_default は予定に指定がないときの扱い（古いデータベースには無い＝全員）。notify_morning は朝のまとめのきまり（null・無い＝前の通知と同じ） */
+export interface ScheduleRow { id: string; name: string; notify_default?: string; notify_morning?: string | null }
 export type NotifyRule = 'all' | 'assignee' | 'off';
 const RULES: NotifyRule[] = ['all', 'assignee', 'off'];
 const asRule = (v: unknown): NotifyRule | undefined => (RULES.includes(v as NotifyRule) ? (v as NotifyRule) : undefined);
@@ -47,7 +47,9 @@ const DATE_RE = /^\\d{4}-\\d{2}-\\d{2}$/;
 const dayNum = (d: string) => Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10))) / 86_400_000;
 export const addDay = (d: string, n: number) => new Date((dayNum(d) + n) * 86_400_000).toISOString().slice(0, 10);
 
-interface Item { scheduleId: string; id: string; date: string; start: number; end: number; title: string; cautions: string[]; todos: { text: string; done: boolean }[]; assignee: string; notify?: NotifyRule }
+interface Item { scheduleId: string; id: string; date: string; start: number; end: number; title: string; cautions: string[]; todos: { text: string; done: boolean }[]; assignee: string; notify?: NotifyRule; remind?: number; morning?: NotifyRule }
+/** 予定ごとの「何分前」（0=ちょうど〜1日前） */
+const REMINDS = [0, 5, 10, 15, 30, 60, 120, 180, 1440];
 function toItem(r: ItemRow): Item | null {
   const d = r.data ?? {};
   if (typeof d.date !== 'string' || !DATE_RE.test(d.date)) return null;
@@ -57,10 +59,19 @@ function toItem(r: ItemRow): Item | null {
     ? d.todos.filter((t): t is { text: string; done: boolean } => !!t && typeof (t as { text?: unknown }).text === 'string').map((t) => ({ text: t.text, done: !!t.done }))
     : [];
   const assignee = typeof d.assignee === 'string' ? d.assignee.trim() : '';
-  return { scheduleId: r.schedule_id, id: r.id, date: d.date, start: d.start, end: d.end, title: d.title.trim() || '（名前なし）', cautions, todos, assignee, notify: asRule(d.notify) };
+  return { scheduleId: r.schedule_id, id: r.id, date: d.date, start: d.start, end: d.end, title: d.title.trim() || '（名前なし）', cautions, todos, assignee, notify: asRule(d.notify), morning: asRule(d.morning), ...(REMINDS.includes(d.remind as number) ? { remind: d.remind as number } : {}) };
 }
 
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+/** 「今から」「10分後」「2時間後」「明日」 */
+export function untilText(until: number): string {
+  if (until <= 0) return '今から';
+  if (until >= 1440 - 30) return '明日';
+  if (until >= 60 && until % 60 === 0) return \`\${until / 60}時間後\`;
+  if (until >= 60) return \`\${Math.floor(until / 60)}時間\${until % 60}分後\`;
+  return \`\${until}分後\`;
+}
 
 /** 予定の前の通知の文面 */
 export function beforePayload(it: Item, until: number, scheduleName: string | null): Payload {
@@ -68,7 +79,7 @@ export function beforePayload(it: Item, until: number, scheduleName: string | nu
   for (const c of it.cautions.slice(0, 3)) lines.push(\`⚠ \${cut(c, 40)}\`);
   for (const t of it.todos.filter((t) => !t.done).slice(0, 3)) lines.push(\`□ \${cut(t.text, 40)}\`);
   return {
-    title: cut(until <= 0 ? \`今から：\${it.title}\` : \`\${until}分後：\${it.title}\`, 60),
+    title: cut(\`\${untilText(until)}：\${it.title}\`, 60),
     body: cut(lines.join('\\n'), 400),
     tag: \`b-\${it.scheduleId}-\${it.id}\`.slice(0, 120),
     url: \`./?date=\${it.date}\`,
@@ -107,30 +118,39 @@ export function shouldNotify(it: Item, userId: string, members: Member[], rule: 
   return owners.length === 0 || owners.some((m) => m.user_id === userId);
 }
 
+/** 朝のまとめのきまり：予定の指定 → スケジュールの朝のきまり → 前の通知と同じ（予定の通知 → スケジュールのきまり） */
+export function morningRuleOf(it: Item, morningDefault: NotifyRule | undefined, rule: NotifyRule | undefined): NotifyRule | undefined {
+  return it.morning ?? morningDefault ?? it.notify ?? rule;
+}
+
 export function planNotifications(now: Date, subs: Sub[], members: Member[], schedules: ScheduleRow[], rows: ItemRow[], sent: Set<string>): Note[] {
   const items = rows.map(toItem).filter((x): x is Item => x !== null);
   const names = new Map(schedules.map((s) => [s.id, s.name]));
   const rules = new Map(schedules.map((s) => [s.id, asRule(s.notify_default)]));
+  const mornings = new Map(schedules.map((s) => [s.id, asRule(s.notify_morning)]));
   const notes: Note[] = [];
   for (const sub of subs) {
     const mine = new Set(members.filter((m) => m.user_id === sub.user_id).map((m) => m.schedule_id));
     if (mine.size === 0) continue;
     const showName = mine.size > 1;
-    const my = items.filter((i) => mine.has(i.scheduleId) && shouldNotify(i, sub.user_id, members, rules.get(i.scheduleId))).sort((a, b) => a.date.localeCompare(b.date) || a.start - b.start);
+    const sorted = items.filter((i) => mine.has(i.scheduleId)).sort((a, b) => a.date.localeCompare(b.date) || a.start - b.start);
+    const my = sorted.filter((i) => shouldNotify(i, sub.user_id, members, rules.get(i.scheduleId)));
+    const myMorning = sorted.filter((i) => shouldNotify({ ...i, notify: morningRuleOf(i, mornings.get(i.scheduleId), undefined) }, sub.user_id, members, rules.get(i.scheduleId)));
     const clock = localClock(now, sub.tz);
     const push = (key: string, payload: Payload, ttl: number) => { if (!sent.has(\`\${sub.id}|\${key}\`)) notes.push({ sub, key, payload, ttl }); };
 
-    if (sub.remind_min > 0) {
-      for (const it of my) {
-        const until = (dayNum(it.date) - dayNum(clock.date)) * 1440 + it.start - clock.min;
-        if (until < 0 || until > sub.remind_min) continue;
-        push(\`b:\${it.scheduleId}:\${it.id}:\${it.date}:\${it.start}\`, beforePayload(it, until, showName ? names.get(it.scheduleId) ?? null : null), 30 * 60);
-      }
+    // 予定ごとの「何分前」があればそれを、なければこの端末の設定（0＝知らせない）を使う
+    for (const it of my) {
+      const lead = it.remind ?? (sub.remind_min > 0 ? sub.remind_min : -1);
+      if (lead < 0) continue;
+      const until = (dayNum(it.date) - dayNum(clock.date)) * 1440 + it.start - clock.min;
+      if (until < 0 || until > lead) continue;
+      push(\`b:\${it.scheduleId}:\${it.id}:\${it.date}:\${it.start}\`, beforePayload(it, until, showName ? names.get(it.scheduleId) ?? null : null), 30 * 60);
     }
     if (sub.morning && /^\\d{2}:\\d{2}$/.test(sub.morning)) {
       const at = Number(sub.morning.slice(0, 2)) * 60 + Number(sub.morning.slice(3, 5));
       if (clock.min >= at && clock.min < at + 60) {
-        const today = my.filter((i) => i.date === clock.date);
+        const today = myMorning.filter((i) => i.date === clock.date);
         if (today.length > 0) push(\`m:\${clock.date}\`, morningPayload(clock.date, today), 3 * 3600);
       }
     }
