@@ -1,6 +1,6 @@
 // オフライン対応：開いたファイルを保存しておき、電波が無いときはそれを使う（ネット優先）
 // 通知：サーバー（push-reminders）から届いたら必ず表示する（iPhone は表示しないと通知の許可が取り消される）
-const VERSION = 'sd-v37';
+const VERSION = 'sd-v38';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
@@ -17,7 +17,7 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : '' }; }
-  const title = typeof d.title === 'string' && d.title ? d.title : 'スケジュール図';
+  const title = typeof d.title === 'string' && d.title ? d.title : 'ゆじゅ〜る';
   const url = new URL(typeof d.url === 'string' ? d.url : './', self.registration.scope).href;
   e.waitUntil(self.registration.showNotification(title, {
     body: typeof d.body === 'string' ? d.body : '',
