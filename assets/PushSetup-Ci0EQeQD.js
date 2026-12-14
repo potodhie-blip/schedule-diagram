@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-PH-jrA4t.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-D0hfODun.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
@@ -171,16 +171,9 @@ export function planNotifications(now: Date, subs: Sub[], members: Member[], sch
         if (today.length > 0 || preps.length > 0) push(\`m:\${clock.date}\`, morningPayload(clock.date, today, preps), 3 * 3600);
       }
     }
+    for (const n of prepAlertNotes(prepRows.filter((r) => mine.has(r.schedule_id)), clock, sub.user_id, members)) push(n.key, n.payload, 6 * 3600);
   }
   return notes;
-}
-
-/** その端末の朝のまとめの1時間のうちか */
-export function inMorningHour(now: Date, sub: Sub): boolean {
-  if (!sub.morning || !/^\\d{2}:\\d{2}$/.test(sub.morning)) return false;
-  const at = Number(sub.morning.slice(0, 2)) * 60 + Number(sub.morning.slice(3, 5));
-  const { min } = localClock(now, sub.tz);
-  return min >= at && min < at + 60;
 }
 
 /** 予定を読み込む日付（各端末の「今日」と「明日」） */
@@ -209,9 +202,10 @@ export const CATEGORY_SHOPS: Record<string, { counter: string; shops: ShopKind[]
   money: { counter: '枚', shops: [] },
   other: { counter: '個', shops: ['variety', 'supermarket'] },
 };
-export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown } }
+export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown } }
 interface PrepItem { name: string; category: string; qty: number; counter?: string; state: string; assignee?: string }
-interface Prep { scheduleId: string; title: string; due: string; entries: PrepItem[] }
+interface PrepAlert { days: number; at: string }
+interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[] }
 
 function toPrep(r: PrepRow): Prep | null {
   const d = r.data ?? {};
@@ -226,7 +220,12 @@ function toPrep(r: PrepRow): Prep | null {
       assignee: typeof o.assignee === 'string' && o.assignee.trim() ? o.assignee.trim() : undefined,
     }];
   });
-  return { scheduleId: r.schedule_id, title: d.title.slice(0, 60), due: d.due, entries };
+  const alerts = (Array.isArray(d.alerts) ? d.alerts : []).flatMap((x) => {
+    const o = (x ?? {}) as Record<string, unknown>;
+    return typeof o.days === 'number' && Number.isInteger(o.days) && o.days >= 0 && o.days <= 30 && typeof o.at === 'string' && /^([01]\\d|2[0-3]):[0-5]\\d$/.test(o.at)
+      ? [{ days: o.days, at: o.at }] : [];
+  }).slice(0, 5);
+  return { scheduleId: r.schedule_id, id: r.id, title: d.title.slice(0, 60), due: d.due, entries, alerts };
 }
 
 /** 「歯ブラシ 2本」（数が1で「個」「つ」なら数を省く） */
@@ -256,6 +255,35 @@ export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, m
     tag: \`arrive-\${kind}\`,
     url: './?view=prep',
   };
+}
+
+/** 準備リストの「何日前・何時」の通知（まだの品がなければ null） */
+export function prepAlertPayload(p: { title: string; due: string }, left: PrepItem[], days: number): Payload {
+  const when = days <= 0 ? '今日が期日' : days === 1 ? '明日が期日' : \`期日まであと\${days}日\`;
+  const buy = left.filter((e) => e.state === 'buy').length;
+  const shown = left.slice(0, 6).map((e) => \`\${e.state === 'buy' ? '🛒' : '・'}\${prepItemLabel(e)}\`);
+  return {
+    title: \`🧳 \${cut(p.title, 24)}：\${when}\`,
+    body: cut([\`まだの物 \${left.length}件\${buy ? \`（買う物 \${buy}件）\` : ''}\`, ...shown, left.length > 6 ? \`ほか\${left.length - 6}件\` : ''].filter(Boolean).join('\\n'), 300),
+    tag: \`prep-\${p.title}\`,
+    url: './?view=prep',
+  };
+}
+
+/** その端末で、いま送る準備リストの通知（決めた時刻から1時間のうち） */
+export function prepAlertNotes(rows: PrepRow[], clock: { date: string; min: number }, userId: string, members: Member[]): { key: string; payload: Payload }[] {
+  const out: { key: string; payload: Payload }[] = [];
+  const nowMin = dayNum(clock.date) * 1440 + clock.min;
+  for (const p of rows.map(toPrep).filter((x): x is Prep => x !== null)) {
+    for (const a of p.alerts) {
+      const fire = (dayNum(p.due) - a.days) * 1440 + Number(a.at.slice(0, 2)) * 60 + Number(a.at.slice(3, 5));
+      if (nowMin < fire || nowMin >= fire + 60) continue;
+      const left = p.entries.filter((e) => e.state !== 'done' && forMe(e, p.scheduleId, userId, members));
+      if (!left.length) continue;
+      out.push({ key: \`p:\${p.scheduleId}:\${p.id}:\${p.due}:\${a.days}:\${a.at}\`, payload: prepAlertPayload(p, left, a.days) });
+    }
+  }
+  return out;
 }
 
 /** 朝のまとめに入れる準備の行（期日の7日前・3日前・前日・当日・過ぎたあと） */
@@ -440,10 +468,8 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     const rows = await rest<ItemRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.item&deleted=eq.false&schedule_id=in.\${inList(sids)}&data->>date=in.\${inList(datesToLoad(now, subs))}\`);
     const since = new Date(now.getTime() - 2 * 86_400_000).toISOString();
     const log = await rest<{ subscription_id: string; key: string }[]>(\`push_log?select=subscription_id,key&subscription_id=in.\${inList(subs.map((s) => s.id))}&sent_at=gte.\${encodeURIComponent(since)}\`);
-    // 準備リストは朝のまとめの時間帯の人がいるときだけ読む（毎分の読み込みを軽くする）
-    const prepRows = subs.some((s) => inMorningHour(now, s))
-      ? await rest<PrepRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.prep&deleted=eq.false&schedule_id=in.\${inList(sids)}\`).catch(() => [] as PrepRow[])
-      : [];
+    // 準備リスト（朝のまとめと「何日前・何時」の通知に使う）。SQL がまだでも予定の通知は止めない
+    const prepRows = await rest<PrepRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.prep&deleted=eq.false&schedule_id=in.\${inList(sids)}\`).catch(() => [] as PrepRow[]);
     notes = planNotifications(now, subs, members, schedules, rows, new Set(log.map((l) => \`\${l.subscription_id}|\${l.key}\`)), prepRows);
   }
 
