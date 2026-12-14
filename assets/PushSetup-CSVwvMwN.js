@@ -1,8 +1,10 @@
-import{n as e,t}from"./index-T_2ZSjNf.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-CRX62QJT.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
 // ・POST {test:true}（画面から）… ログイン中の人の端末に、テスト通知を1つ送る
+// ・GET ?arrive=店の種類&key=合言葉（iPhone のショートカット「到着」から）… その人の準備リストで、その店で買えそうな物を通知する
+//   &test=1 を付けると、買う物がなくても確認用の通知を送る。合言葉は準備タブで作る（表 arrive_keys にハッシュだけを保存）
 //
 // 必要な設定（Edge Functions → Secrets）
 //   VAPID_KEYS … アプリの「通知の準備」画面（?setup=push）で作った値 {"publicKey","privateJWK","subject"}
@@ -94,15 +96,15 @@ export function beforePayload(it: Item, until: number, scheduleName: string | nu
 }
 
 /** 朝のまとめの文面 */
-export function morningPayload(date: string, items: Item[]): Payload {
+export function morningPayload(date: string, items: Item[], prepLines: string[] = []): Payload {
   const cautions = items.reduce((n, i) => n + i.cautions.length, 0);
   const todos = items.flatMap((i) => i.todos);
   const head = [cautions ? \`⚠ 注意点 \${cautions}件\` : '', todos.length ? \`□ やること \${todos.filter((t) => t.done).length}/\${todos.length}\` : ''].filter(Boolean).join('・');
   const shown = items.slice(0, 6).map((i) => \`\${i.allDay ? '終日' : hm(i.start)} \${cut(i.title, 24)}\${i.cautions.length ? ' ⚠' : ''}\`);
   if (items.length > 6) shown.push(\`ほか \${items.length - 6}件\`);
   return {
-    title: \`今日の予定 \${items.length}件（\${Number(date.slice(5, 7))}/\${Number(date.slice(8, 10))}）\`,
-    body: cut([head, ...shown].filter(Boolean).join('\\n'), 400),
+    title: items.length ? \`今日の予定 \${items.length}件（\${Number(date.slice(5, 7))}/\${Number(date.slice(8, 10))}）\` : \`準備のお知らせ（\${Number(date.slice(5, 7))}/\${Number(date.slice(8, 10))}）\`,
+    body: cut([head, ...shown, ...prepLines].filter(Boolean).join('\\n'), 400),
     tag: \`m-\${date}\`,
     url: \`./?date=\${date}\`,
     date,
@@ -129,7 +131,7 @@ export function morningRuleOf(it: Item, morningDefault: NotifyRule | undefined, 
   return it.morning ?? morningDefault ?? it.notify ?? rule;
 }
 
-export function planNotifications(now: Date, subs: Sub[], members: Member[], schedules: ScheduleRow[], rows: ItemRow[], sent: Set<string>): Note[] {
+export function planNotifications(now: Date, subs: Sub[], members: Member[], schedules: ScheduleRow[], rows: ItemRow[], sent: Set<string>, prepRows: PrepRow[] = []): Note[] {
   const items = rows.map(toItem).filter((x): x is Item => x !== null);
   const names = new Map(schedules.map((s) => [s.id, s.name]));
   const rules = new Map(schedules.map((s) => [s.id, asRule(s.notify_default)]));
@@ -165,11 +167,20 @@ export function planNotifications(now: Date, subs: Sub[], members: Member[], sch
       const at = Number(sub.morning.slice(0, 2)) * 60 + Number(sub.morning.slice(3, 5));
       if (clock.min >= at && clock.min < at + 60) {
         const today = myMorning.filter((i) => i.date === clock.date);
-        if (today.length > 0) push(\`m:\${clock.date}\`, morningPayload(clock.date, today), 3 * 3600);
+        const preps = prepMorningLines(prepRows.filter((r) => mine.has(r.schedule_id)), clock.date);
+        if (today.length > 0 || preps.length > 0) push(\`m:\${clock.date}\`, morningPayload(clock.date, today, preps), 3 * 3600);
       }
     }
   }
   return notes;
+}
+
+/** その端末の朝のまとめの1時間のうちか */
+export function inMorningHour(now: Date, sub: Sub): boolean {
+  if (!sub.morning || !/^\\d{2}:\\d{2}$/.test(sub.morning)) return false;
+  const at = Number(sub.morning.slice(0, 2)) * 60 + Number(sub.morning.slice(3, 5));
+  const { min } = localClock(now, sub.tz);
+  return min >= at && min < at + 60;
 }
 
 /** 予定を読み込む日付（各端末の「今日」と「明日」） */
@@ -177,6 +188,87 @@ export function datesToLoad(now: Date, subs: Sub[]): string[] {
   const s = new Set<string>();
   for (const sub of subs) { const d = localClock(now, sub.tz).date; s.add(d); s.add(addDay(d, 1)); }
   return [...s].sort();
+}
+
+// ---------- 準備リスト（src/model/prep.ts と同じ対応表。テストで一致を確かめている） ----------
+export type ShopKind = 'clothes' | 'shoes' | 'supermarket' | 'convenience' | 'drugstore' | 'electronics' | 'variety' | 'stationery';
+export const SHOP_NAMES: Record<ShopKind, string> = {
+  clothes: '衣料品店', shoes: '靴屋', supermarket: 'スーパー', convenience: 'コンビニ', drugstore: 'ドラッグストア',
+  electronics: '家電量販店', variety: '100円ショップ・雑貨店', stationery: '文房具店',
+};
+export const CATEGORY_SHOPS: Record<string, { counter: string; shops: ShopKind[] }> = {
+  clothes: { counter: '枚', shops: ['clothes', 'variety'] },
+  shoes: { counter: '足', shops: ['shoes', 'clothes', 'convenience'] },
+  food: { counter: '個', shops: ['supermarket', 'convenience'] },
+  drink: { counter: '本', shops: ['supermarket', 'convenience'] },
+  daily: { counter: '本', shops: ['drugstore', 'convenience', 'variety'] },
+  medicine: { counter: '箱', shops: ['drugstore'] },
+  paper: { counter: '枚', shops: ['stationery', 'convenience'] },
+  device: { counter: '台', shops: ['electronics'] },
+  cable: { counter: '本', shops: ['electronics', 'convenience', 'variety'] },
+  money: { counter: '枚', shops: [] },
+  other: { counter: '個', shops: ['variety', 'supermarket'] },
+};
+export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown } }
+interface PrepItem { name: string; category: string; qty: number; counter?: string; state: string; assignee?: string }
+interface Prep { scheduleId: string; title: string; due: string; entries: PrepItem[] }
+
+function toPrep(r: PrepRow): Prep | null {
+  const d = r.data ?? {};
+  if (typeof d.title !== 'string' || typeof d.due !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(d.due)) return null;
+  const entries = (Array.isArray(d.entries) ? d.entries : []).flatMap((x) => {
+    const o = (x ?? {}) as Record<string, unknown>;
+    if (typeof o.name !== 'string' || !o.name.trim()) return [];
+    const category = typeof o.category === 'string' && o.category in CATEGORY_SHOPS ? o.category : 'other';
+    return [{
+      name: o.name.trim().slice(0, 60), category, qty: typeof o.qty === 'number' && o.qty >= 1 ? Math.round(o.qty) : 1,
+      counter: typeof o.counter === 'string' ? o.counter : undefined, state: typeof o.state === 'string' ? o.state : 'have',
+      assignee: typeof o.assignee === 'string' && o.assignee.trim() ? o.assignee.trim() : undefined,
+    }];
+  });
+  return { scheduleId: r.schedule_id, title: d.title.slice(0, 60), due: d.due, entries };
+}
+
+/** 「歯ブラシ 2本」（数が1で「個」「つ」なら数を省く） */
+export function prepItemLabel(e: { name: string; category: string; qty: number; counter?: string }): string {
+  const c = e.counter || CATEGORY_SHOPS[e.category]?.counter || '個';
+  return e.qty <= 1 && (c === '個' || c === 'つ') ? e.name : \`\${e.name} \${e.qty}\${c}\`;
+}
+
+/** 担当が自分（担当名が同じ）か、担当なしの品だけ。担当名を決めていない人には全部 */
+const forMe = (e: PrepItem, scheduleId: string, userId: string, members: Member[]) => {
+  if (!e.assignee) return true;
+  const me = members.find((m) => m.user_id === userId && m.schedule_id === scheduleId);
+  const myName = (me?.notify_name ?? '').trim();
+  return !myName || myName === e.assignee;
+};
+
+/** 店に着いたときの通知（買う物がなければ null） */
+export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, members: Member[]): Payload | null {
+  const list = rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due));
+  const hits = list.flatMap((p) => p.entries.filter((e) => e.state === 'buy' && CATEGORY_SHOPS[e.category].shops.includes(kind) && forMe(e, p.scheduleId, userId, members)).map((e) => ({ e, p })));
+  if (!hits.length) return null;
+  const shown = hits.slice(0, 5).map(({ e }) => prepItemLabel(e));
+  const lists = [...new Set(hits.map((h) => h.p.title))];
+  return {
+    title: \`🛒 \${SHOP_NAMES[kind]}で買えそうな物（\${hits.length}件）\`,
+    body: cut(\`\${shown.join('・')}\${hits.length > 5 ? \` ほか\${hits.length - 5}件\` : ''}\\n\${lists.join('・')}\`, 300),
+    tag: \`arrive-\${kind}\`,
+    url: './?view=prep',
+  };
+}
+
+/** 朝のまとめに入れる準備の行（期日の7日前・3日前・前日・当日・過ぎたあと） */
+export function prepMorningLines(rows: PrepRow[], today: string): string[] {
+  const out: string[] = [];
+  for (const p of rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due))) {
+    const left = p.entries.filter((e) => e.state !== 'done').length;
+    if (!left) continue;
+    const days = dayNum(p.due) - dayNum(today);
+    const when = days < 0 ? '期日を過ぎています' : days === 0 ? '今日が期日' : [1, 3, 7].includes(days) ? \`期日まであと\${days}日\` : '';
+    if (when) out.push(\`🧳 \${cut(p.title, 20)}：\${when}（残り\${left}件）\`);
+  }
+  return out;
 }
 
 // ---------- サーバーとしての処理 ----------
@@ -267,8 +359,10 @@ function sameText(a: string, b: string) {
 export async function handle(req: Request, env: Env, deps: Deps): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const vapid = readVapid(env);
-  if (req.method === 'GET') return vapid ? json({ publicKey: vapid.publicKey }) : json({ error: 'not_configured' }, 503);
-  if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+  const q = new URL(req.url).searchParams;
+  const arrive = q.get('arrive');
+  if (req.method === 'GET' && !arrive) return vapid ? json({ publicKey: vapid.publicKey }) : json({ error: 'not_configured' }, 503);
+  if (req.method !== 'POST' && !(req.method === 'GET' && arrive)) return json({ error: 'method_not_allowed' }, 405);
   if (!vapid) return json({ error: 'not_configured' }, 503);
 
   const base = (env.get('SUPABASE_URL') ?? '').replace(/\\/$/, '');
@@ -284,7 +378,7 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   };
 
   let body: { test?: unknown } = {};
-  try { body = await req.json(); } catch { /* 空でもよい */ }
+  if (req.method === 'POST') { try { body = await req.json(); } catch { /* 空でもよい */ } }
   const given = req.headers.get('apikey') ?? '';
   const bearer = (req.headers.get('authorization') ?? '').replace(/^Bearer\\s+/i, '');
   const isServer = keys.some((k) => sameText(k, given) || sameText(k, bearer));
@@ -294,7 +388,36 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
 
   let notes: Note[];
   let subs: Sub[];
-  if (body.test === true) {
+  let logIt = body.test !== true;
+  if (arrive) {
+    // iPhone のショートカット（店に着いたら）：合言葉で本人を確かめ、その人の端末だけに送る
+    if (!(arrive in SHOP_NAMES)) return json({ error: 'unknown_shop', shops: Object.keys(SHOP_NAMES) }, 400);
+    const kind = arrive as ShopKind;
+    const secret = q.get('key') ?? '';
+    if (!/^[0-9a-f]{64}$/.test(secret)) return json({ error: 'unauthorized' }, 401);
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const owner = await rest<{ user_id: string }[]>(\`arrive_keys?select=user_id&key_hash=eq.\${hash}\`);
+    const userId = owner[0]?.user_id;
+    if (!userId) return json({ error: 'unauthorized' }, 401);
+    subs = await rest<Sub[]>(\`push_subscriptions?select=\${subCols}&user_id=eq.\${encodeURIComponent(userId)}\`);
+    if (subs.length === 0) return json({ sent: 0, reason: 'no_device' });
+    let payload: Payload | null;
+    if (q.get('test') === '1') {
+      payload = { title: \`🛒 \${SHOP_NAMES[kind]}に着きました（テスト）\`, body: '本番では、準備リストで「買う」にした物のうち、この店で買えそうな物をお知らせします。', tag: \`arrive-\${kind}\`, url: './?view=prep' };
+      logIt = false;
+    } else {
+      const mine = await rest<Member[]>(\`schedule_members?select=*&user_id=eq.\${encodeURIComponent(userId)}\`);
+      const sids = [...new Set(mine.map((m) => m.schedule_id))];
+      const rows = sids.length ? await rest<PrepRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.prep&deleted=eq.false&schedule_id=in.\${inList(sids)}\`) : [];
+      payload = arrivePayload(kind, rows, userId, mine);
+    }
+    if (!payload) return json({ sent: 0, reason: 'nothing' });
+    // 同じ店の種類は30分に1回まで（出入りで何度も鳴らないように）
+    const key = \`a:\${kind}:\${Math.floor(now.getTime() / 1_800_000)}\`;
+    const log = logIt ? await rest<{ subscription_id: string }[]>(\`push_log?select=subscription_id&key=eq.\${encodeURIComponent(key)}&subscription_id=in.\${inList(subs.map((s) => s.id))}\`) : [];
+    const sentTo = new Set(log.map((l) => l.subscription_id));
+    notes = subs.filter((s) => !sentTo.has(s.id)).map((sub) => ({ sub, key, ttl: 1800, payload: payload! }));
+  } else if (body.test === true) {
     // 画面からのテスト：ログインのトークンで本人を確かめ、その人の端末だけに送る
     if (!bearer || isServer) return json({ error: 'unauthorized' }, 401);
     const u = await deps.fetch(\`\${base}/auth/v1/user\`, { headers: { apikey: key, Authorization: \`Bearer \${bearer}\` } });
@@ -317,7 +440,11 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     const rows = await rest<ItemRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.item&deleted=eq.false&schedule_id=in.\${inList(sids)}&data->>date=in.\${inList(datesToLoad(now, subs))}\`);
     const since = new Date(now.getTime() - 2 * 86_400_000).toISOString();
     const log = await rest<{ subscription_id: string; key: string }[]>(\`push_log?select=subscription_id,key&subscription_id=in.\${inList(subs.map((s) => s.id))}&sent_at=gte.\${encodeURIComponent(since)}\`);
-    notes = planNotifications(now, subs, members, schedules, rows, new Set(log.map((l) => \`\${l.subscription_id}|\${l.key}\`)));
+    // 準備リストは朝のまとめの時間帯の人がいるときだけ読む（毎分の読み込みを軽くする）
+    const prepRows = subs.some((s) => inMorningHour(now, s))
+      ? await rest<PrepRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.prep&deleted=eq.false&schedule_id=in.\${inList(sids)}\`).catch(() => [] as PrepRow[])
+      : [];
+    notes = planNotifications(now, subs, members, schedules, rows, new Set(log.map((l) => \`\${l.subscription_id}|\${l.key}\`)), prepRows);
   }
 
   let sent = 0, failed = 0;
@@ -338,9 +465,9 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
       failed++;
     }
   }
-  if (done.length && body.test !== true) await rest('push_log', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(done) });
+  if (done.length && logIt) await rest('push_log', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(done) });
   if (gone.size) await rest(\`push_subscriptions?id=in.\${inList([...gone])}\`, { method: 'DELETE' });
-  if (body.test !== true && now.getUTCMinutes() === 0) await rest('rpc/prune_push_log', { method: 'POST', body: '{}' }).catch(() => {});
+  if (!arrive && body.test !== true && now.getUTCMinutes() === 0) await rest('rpc/prune_push_log', { method: 'POST', body: '{}' }).catch(() => {});
   return json({ sent, failed, removed: gone.size });
 }
 
