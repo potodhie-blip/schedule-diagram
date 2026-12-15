@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-CyXlEMIK.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-BsaUdRQJ.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
@@ -202,10 +202,10 @@ export const CATEGORY_SHOPS: Record<string, { counter: string; shops: ShopKind[]
   money: { counter: '枚', shops: [] },
   other: { counter: '個', shops: ['variety', 'supermarket'] },
 };
-export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown } }
-interface PrepItem { name: string; category: string; qty: number; counter?: string; state: string; assignee?: string }
+export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown; kind?: unknown } }
+interface PrepItem { name: string; category: string; qty: number; counter?: string; state: string; assignee?: string; by?: string }
 interface PrepAlert { days: number; at: string }
-interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[] }
+interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[]; shopping: boolean }
 
 function toPrep(r: PrepRow): Prep | null {
   const d = r.data ?? {};
@@ -218,6 +218,7 @@ function toPrep(r: PrepRow): Prep | null {
       name: o.name.trim().slice(0, 60), category, qty: typeof o.qty === 'number' && o.qty >= 1 ? Math.round(o.qty) : 1,
       counter: typeof o.counter === 'string' ? o.counter : undefined, state: typeof o.state === 'string' ? o.state : 'have',
       assignee: typeof o.assignee === 'string' && o.assignee.trim() ? o.assignee.trim() : undefined,
+      by: typeof o.by === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(o.by) ? o.by : undefined,
     }];
   });
   const alerts = (Array.isArray(d.alerts) ? d.alerts : []).flatMap((x) => {
@@ -225,7 +226,7 @@ function toPrep(r: PrepRow): Prep | null {
     return typeof o.days === 'number' && Number.isInteger(o.days) && o.days >= 0 && o.days <= 30 && typeof o.at === 'string' && /^([01]\\d|2[0-3]):[0-5]\\d$/.test(o.at)
       ? [{ days: o.days, at: o.at }] : [];
   }).slice(0, 5);
-  return { scheduleId: r.schedule_id, id: r.id, title: d.title.slice(0, 60), due: d.due, entries, alerts };
+  return { scheduleId: r.schedule_id, id: r.id, title: d.title.slice(0, 60), due: d.due, entries, alerts, shopping: d.kind === 'shopping' };
 }
 
 /** 「歯ブラシ 2本」（数が1で「個」「つ」なら数を省く） */
@@ -233,6 +234,9 @@ export function prepItemLabel(e: { name: string; category: string; qty: number; 
   const c = e.counter || CATEGORY_SHOPS[e.category]?.counter || '個';
   return e.qty <= 1 && (c === '個' || c === 'つ') ? e.name : \`\${e.name} \${e.qty}\${c}\`;
 }
+
+/** 買い物リストの品（1つで数え方を指定していなければ名前だけ。src/model/prep.ts の shopLabel と同じ） */
+export const shopItemLabel = (e: { name: string; category: string; qty: number; counter?: string }) => (e.qty <= 1 && !e.counter ? e.name : prepItemLabel(e));
 
 /** 担当が自分（担当名が同じ）か、担当なしの品だけ。担当名を決めていない人には全部 */
 const forMe = (e: PrepItem, scheduleId: string, userId: string, members: Member[]) => {
@@ -247,7 +251,7 @@ export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, m
   const list = rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due));
   const hits = list.flatMap((p) => p.entries.filter((e) => e.state === 'buy' && CATEGORY_SHOPS[e.category].shops.includes(kind) && forMe(e, p.scheduleId, userId, members)).map((e) => ({ e, p })));
   if (!hits.length) return null;
-  const shown = hits.slice(0, 5).map(({ e }) => prepItemLabel(e));
+  const shown = hits.slice(0, 5).map(({ e, p }) => (p.shopping ? shopItemLabel(e) : prepItemLabel(e)));
   const lists = [...new Set(hits.map((h) => h.p.title))];
   return {
     title: \`🛒 \${SHOP_NAMES[kind]}で買えそうな物（\${hits.length}件）\`,
@@ -290,6 +294,12 @@ export function prepAlertNotes(rows: PrepRow[], clock: { date: string; min: numb
 export function prepMorningLines(rows: PrepRow[], today: string): string[] {
   const out: string[] = [];
   for (const p of rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due))) {
+    if (p.shopping) {
+      // お買い物リスト：今日中（と、過ぎた物）だけ朝に知らせる
+      const urgent = p.entries.filter((e) => e.state !== 'done' && e.by && e.by <= today);
+      if (urgent.length) out.push(\`🛒 今日中に買う物：\${cut(urgent.slice(0, 4).map((e) => shopItemLabel(e)).join('・'), 60)}\${urgent.length > 4 ? \` ほか\${urgent.length - 4}件\` : ''}\`);
+      continue;
+    }
     const left = p.entries.filter((e) => e.state !== 'done').length;
     if (!left) continue;
     const days = dayNum(p.due) - dayNum(today);
