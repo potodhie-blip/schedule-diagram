@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-BsaUdRQJ.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-B3v2rd0U.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
@@ -257,7 +257,7 @@ export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, m
     title: \`🛒 \${SHOP_NAMES[kind]}で買えそうな物（\${hits.length}件）\`,
     body: cut(\`\${shown.join('・')}\${hits.length > 5 ? \` ほか\${hits.length - 5}件\` : ''}\\n\${lists.join('・')}\`, 300),
     tag: \`arrive-\${kind}\`,
-    url: './?view=prep',
+    url: hits.every((h) => h.p.shopping) ? './?view=shop' : './?view=prep',
   };
 }
 
