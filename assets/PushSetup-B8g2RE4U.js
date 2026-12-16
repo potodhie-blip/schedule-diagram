@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-C_P-9jTb.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-B5WKhFjV.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
 // ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
@@ -203,7 +203,7 @@ export const CATEGORY_SHOPS: Record<string, { counter: string; shops: ShopKind[]
   other: { counter: '個', shops: ['variety', 'supermarket'] },
 };
 export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown; kind?: unknown } }
-interface PrepItem { name: string; category: string; qty: number; counter?: string; state: string; assignee?: string; by?: string }
+interface PrepItem { id?: string; name: string; category: string; qty: number; counter?: string; state: string; assignee?: string; by?: string; fromPrep?: string }
 interface PrepAlert { days: number; at: string }
 interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[]; shopping: boolean }
 
@@ -219,6 +219,7 @@ function toPrep(r: PrepRow): Prep | null {
       counter: typeof o.counter === 'string' ? o.counter : undefined, state: typeof o.state === 'string' ? o.state : 'have',
       assignee: typeof o.assignee === 'string' && o.assignee.trim() ? o.assignee.trim() : undefined,
       by: typeof o.by === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(o.by) ? o.by : undefined,
+      id: typeof o.id === 'string' ? o.id : undefined, fromPrep: typeof o.fromPrep === 'string' ? o.fromPrep : undefined,
     }];
   });
   const alerts = (Array.isArray(d.alerts) ? d.alerts : []).flatMap((x) => {
@@ -249,7 +250,9 @@ const forMe = (e: PrepItem, scheduleId: string, userId: string, members: Member[
 /** 店に着いたときの通知（買う物がなければ null） */
 export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, members: Member[]): Payload | null {
   const list = rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due));
-  const hits = list.flatMap((p) => p.entries.filter((e) => e.state === 'buy' && CATEGORY_SHOPS[e.category].shops.includes(kind) && forMe(e, p.scheduleId, userId, members)).map((e) => ({ e, p })));
+  // 準備リストの「買う」はお買い物リストにも入る（fromPrep）。そちらに入っている物は二重に数えない
+  const linked = new Set(list.filter((p) => p.shopping).flatMap((p) => p.entries.flatMap((e) => (e.fromPrep ? [\`\${p.scheduleId}:\${e.fromPrep}\`] : []))));
+  const hits = list.flatMap((p) => p.entries.filter((e) => e.state === 'buy' && !(!p.shopping && e.id && linked.has(\`\${p.scheduleId}:\${p.id}/\${e.id}\`)) && CATEGORY_SHOPS[e.category].shops.includes(kind) && forMe(e, p.scheduleId, userId, members)).map((e) => ({ e, p })));
   if (!hits.length) return null;
   const shown = hits.slice(0, 5).map(({ e, p }) => (p.shopping ? shopItemLabel(e) : prepItemLabel(e)));
   const lists = [...new Set(hits.map((h) => h.p.title))];
