@@ -1,6 +1,6 @@
 // オフライン対応：開いたファイルを保存しておき、電波が無いときはそれを使う（ネット優先）
 // 通知：サーバー（push-reminders）から届いたら必ず表示する（iPhone は表示しないと通知の許可が取り消される）
-const VERSION = 'sd-v57';
+const VERSION = 'sd-v58';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
