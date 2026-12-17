@@ -1,10 +1,8 @@
-import{n as e,t}from"./index-6E0OevpB.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
+import{n as e,t}from"./index-BKIW8rtL.js";var n=e(),r=`// 通知を送る関数（Supabase Edge Function / Deno）。1ファイルだけで動くので、ダッシュボードのエディタに貼り付けてデプロイできる。
 //
 // ・GET                      … 画面が通知の登録に使う「公開鍵」を返す（秘密ではない）
-// ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）と朝のまとめを送る。apikey ヘッダーにプロジェクトの secret key が必要
+// ・POST（定時実行から）       … 予定の前（予定ごとの指定、なければ端末ごとの 5〜60分前）・朝のまとめ・準備リストとお買い物リストの時刻の通知を送る。apikey ヘッダーにプロジェクトの secret key が必要
 // ・POST {test:true}（画面から）… ログイン中の人の端末に、テスト通知を1つ送る
-// ・GET ?arrive=店の種類&key=合言葉（iPhone のショートカット「到着」から）… その人の準備リストで、その店で買えそうな物を通知する
-//   &test=1 を付けると、買う物がなくても確認用の通知を送る。合言葉は準備タブで作る（表 arrive_keys にハッシュだけを保存）
 //
 // 必要な設定（Edge Functions → Secrets）
 //   VAPID_KEYS … アプリの「通知の準備」画面（?setup=push）で作った値 {"publicKey","privateJWK","subject"}
@@ -172,6 +170,7 @@ export function planNotifications(now: Date, subs: Sub[], members: Member[], sch
       }
     }
     for (const n of prepAlertNotes(prepRows.filter((r) => mine.has(r.schedule_id)), clock, sub.user_id, members)) push(n.key, n.payload, 6 * 3600);
+    for (const n of shopAlertNotes(prepRows.filter((r) => mine.has(r.schedule_id)), clock, sub.user_id, members)) push(n.key, n.payload, 3 * 3600);
   }
   return notes;
 }
@@ -183,29 +182,16 @@ export function datesToLoad(now: Date, subs: Sub[]): string[] {
   return [...s].sort();
 }
 
-// ---------- 準備リスト（src/model/prep.ts と同じ対応表。テストで一致を確かめている） ----------
-export type ShopKind = 'clothes' | 'shoes' | 'supermarket' | 'convenience' | 'drugstore' | 'electronics' | 'variety' | 'stationery';
-export const SHOP_NAMES: Record<ShopKind, string> = {
-  clothes: '衣料品店', shoes: '靴屋', supermarket: 'スーパー', convenience: 'コンビニ', drugstore: 'ドラッグストア',
-  electronics: '家電量販店', variety: '100円ショップ・雑貨店', stationery: '文房具店',
+// ---------- 準備リスト（src/model/prep.ts と同じ数え方。テストで一致を確かめている） ----------
+export const CATEGORY_COUNTERS: Record<string, string> = {
+  clothes: '枚', shoes: '足', food: '個', drink: '本', daily: '本', medicine: '箱',
+  paper: '枚', device: '台', cable: '本', money: '枚', other: '個',
 };
-export const CATEGORY_SHOPS: Record<string, { counter: string; shops: ShopKind[] }> = {
-  clothes: { counter: '枚', shops: ['clothes', 'variety'] },
-  shoes: { counter: '足', shops: ['shoes', 'clothes', 'convenience'] },
-  food: { counter: '個', shops: ['supermarket', 'convenience'] },
-  drink: { counter: '本', shops: ['supermarket', 'convenience'] },
-  daily: { counter: '本', shops: ['drugstore', 'convenience', 'variety'] },
-  medicine: { counter: '箱', shops: ['drugstore'] },
-  paper: { counter: '枚', shops: ['stationery', 'convenience'] },
-  device: { counter: '台', shops: ['electronics'] },
-  cable: { counter: '本', shops: ['electronics', 'convenience', 'variety'] },
-  money: { counter: '枚', shops: [] },
-  other: { counter: '個', shops: ['variety', 'supermarket'] },
-};
-export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown; kind?: unknown } }
+export interface PrepRow { schedule_id: string; id: string; data: { title?: unknown; due?: unknown; entries?: unknown; alerts?: unknown; kind?: unknown; shopAlerts?: unknown } }
 interface PrepItem { id?: string; name: string; category: string; qty: number; counter?: string; state: string; assignee?: string; by?: string; fromPrep?: string }
 interface PrepAlert { days: number; at: string }
-interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[]; shopping: boolean }
+export interface ShopAlert { at: string; date?: string; week?: number[] }
+interface Prep { scheduleId: string; id: string; title: string; due: string; entries: PrepItem[]; alerts: PrepAlert[]; shopAlerts: ShopAlert[]; shopping: boolean }
 
 function toPrep(r: PrepRow): Prep | null {
   const d = r.data ?? {};
@@ -213,7 +199,7 @@ function toPrep(r: PrepRow): Prep | null {
   const entries = (Array.isArray(d.entries) ? d.entries : []).flatMap((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
     if (typeof o.name !== 'string' || !o.name.trim()) return [];
-    const category = typeof o.category === 'string' && o.category in CATEGORY_SHOPS ? o.category : 'other';
+    const category = typeof o.category === 'string' && o.category in CATEGORY_COUNTERS ? o.category : 'other';
     return [{
       name: o.name.trim().slice(0, 60), category, qty: typeof o.qty === 'number' && o.qty >= 1 ? Math.round(o.qty) : 1,
       counter: typeof o.counter === 'string' ? o.counter : undefined, state: typeof o.state === 'string' ? o.state : 'have',
@@ -227,12 +213,19 @@ function toPrep(r: PrepRow): Prep | null {
     return typeof o.days === 'number' && Number.isInteger(o.days) && o.days >= 0 && o.days <= 30 && typeof o.at === 'string' && /^([01]\\d|2[0-3]):[0-5]\\d$/.test(o.at)
       ? [{ days: o.days, at: o.at }] : [];
   }).slice(0, 5);
-  return { scheduleId: r.schedule_id, id: r.id, title: d.title.slice(0, 60), due: d.due, entries, alerts, shopping: d.kind === 'shopping' };
+  const shopAlerts = d.kind !== 'shopping' ? [] : (Array.isArray(d.shopAlerts) ? d.shopAlerts : []).flatMap((x): ShopAlert[] => {
+    const o = (x ?? {}) as Record<string, unknown>;
+    if (typeof o.at !== 'string' || !/^([01]\\d|2[0-3]):[0-5]\\d$/.test(o.at)) return [];
+    if (typeof o.date === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(o.date)) return [{ at: o.at, date: o.date }];
+    const week = Array.isArray(o.week) ? o.week.filter((n): n is number => Number.isInteger(n) && n >= 0 && n <= 6) : [];
+    return week.length ? [{ at: o.at, week }] : [];
+  }).slice(0, 5);
+  return { scheduleId: r.schedule_id, id: r.id, title: d.title.slice(0, 60), due: d.due, entries, alerts, shopAlerts, shopping: d.kind === 'shopping' };
 }
 
 /** 「歯ブラシ 2本」（数が1で「個」「つ」なら数を省く） */
 export function prepItemLabel(e: { name: string; category: string; qty: number; counter?: string }): string {
-  const c = e.counter || CATEGORY_SHOPS[e.category]?.counter || '個';
+  const c = e.counter || CATEGORY_COUNTERS[e.category] || '個';
   return e.qty <= 1 && (c === '個' || c === 'つ') ? e.name : \`\${e.name} \${e.qty}\${c}\`;
 }
 
@@ -246,23 +239,6 @@ const forMe = (e: PrepItem, scheduleId: string, userId: string, members: Member[
   const myName = (me?.notify_name ?? '').trim();
   return !myName || myName === e.assignee;
 };
-
-/** 店に着いたときの通知（買う物がなければ null） */
-export function arrivePayload(kind: ShopKind, rows: PrepRow[], userId: string, members: Member[]): Payload | null {
-  const list = rows.map(toPrep).filter((x): x is Prep => x !== null).sort((a, b) => a.due.localeCompare(b.due));
-  // 準備リストの「買う」はお買い物リストにも入る（fromPrep）。そちらに入っている物は二重に数えない
-  const linked = new Set(list.filter((p) => p.shopping).flatMap((p) => p.entries.flatMap((e) => (e.fromPrep ? [\`\${p.scheduleId}:\${e.fromPrep}\`] : []))));
-  const hits = list.flatMap((p) => p.entries.filter((e) => e.state === 'buy' && !(!p.shopping && e.id && linked.has(\`\${p.scheduleId}:\${p.id}/\${e.id}\`)) && CATEGORY_SHOPS[e.category].shops.includes(kind) && forMe(e, p.scheduleId, userId, members)).map((e) => ({ e, p })));
-  if (!hits.length) return null;
-  const shown = hits.slice(0, 5).map(({ e, p }) => (p.shopping ? shopItemLabel(e) : prepItemLabel(e)));
-  const lists = [...new Set(hits.map((h) => h.p.title))];
-  return {
-    title: \`🛒 \${SHOP_NAMES[kind]}で買えそうな物（\${hits.length}件）\`,
-    body: cut(\`\${shown.join('・')}\${hits.length > 5 ? \` ほか\${hits.length - 5}件\` : ''}\\n\${lists.join('・')}\`, 300),
-    tag: \`arrive-\${kind}\`,
-    url: hits.every((h) => h.p.shopping) ? './?view=shop' : './?view=prep',
-  };
-}
 
 /** 準備リストの「何日前・何時」の通知（まだの品がなければ null） */
 export function prepAlertPayload(p: { title: string; due: string }, left: PrepItem[], days: number): Payload {
@@ -288,6 +264,37 @@ export function prepAlertNotes(rows: PrepRow[], clock: { date: string; min: numb
       const left = p.entries.filter((e) => e.state !== 'done' && forMe(e, p.scheduleId, userId, members));
       if (!left.length) continue;
       out.push({ key: \`p:\${p.scheduleId}:\${p.id}:\${p.due}:\${a.days}:\${a.at}\`, payload: prepAlertPayload(p, left, a.days) });
+    }
+  }
+  return out;
+}
+
+/** お買い物リストの通知の中身：まだ買っていない物（今日中・過ぎた物を先に） */
+export function shopAlertPayload(left: PrepItem[], today: string): Payload {
+  const rank = (e: PrepItem) => (e.by && e.by <= today ? 0 : e.by ? 1 : 2);
+  const sorted = [...left].sort((a, b) => rank(a) - rank(b));
+  const urgent = sorted.filter((e) => rank(e) === 0).length;
+  const shown = sorted.slice(0, 8).map((e) => \`\${rank(e) === 0 ? '❗' : '・'}\${shopItemLabel(e)}\`);
+  return {
+    title: \`🛒 お買い物：まだ \${left.length}件\${urgent ? \`（今日中 \${urgent}件）\` : ''}\`,
+    body: cut([...shown, left.length > 8 ? \`ほか\${left.length - 8}件\` : ''].filter(Boolean).join('\\n'), 300),
+    tag: 'shop-alert',
+    url: './?view=shop',
+  };
+}
+
+/** お買い物リストの「日付・曜日と時刻」の通知（決めた時刻から1時間のうち。まだの物がなければ送らない） */
+export function shopAlertNotes(rows: PrepRow[], clock: { date: string; min: number }, userId: string, members: Member[]): { key: string; payload: Payload }[] {
+  const out: { key: string; payload: Payload }[] = [];
+  const weekday = new Date(dayNum(clock.date) * 86_400_000).getUTCDay();
+  for (const p of rows.map(toPrep).filter((x): x is Prep => x !== null && x.shopping)) {
+    const left = p.entries.filter((e) => e.state !== 'done' && forMe(e, p.scheduleId, userId, members));
+    if (!left.length) continue;
+    for (const a of p.shopAlerts) {
+      if (a.date ? a.date !== clock.date : !a.week?.includes(weekday)) continue;
+      const fire = Number(a.at.slice(0, 2)) * 60 + Number(a.at.slice(3, 5));
+      if (clock.min < fire || clock.min >= fire + 60) continue;
+      out.push({ key: \`s:\${p.scheduleId}:\${p.id}:\${clock.date}:\${a.at}\`, payload: shopAlertPayload(left, clock.date) });
     }
   }
   return out;
@@ -400,10 +407,8 @@ function sameText(a: string, b: string) {
 export async function handle(req: Request, env: Env, deps: Deps): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const vapid = readVapid(env);
-  const q = new URL(req.url).searchParams;
-  const arrive = q.get('arrive');
-  if (req.method === 'GET' && !arrive) return vapid ? json({ publicKey: vapid.publicKey }) : json({ error: 'not_configured' }, 503);
-  if (req.method !== 'POST' && !(req.method === 'GET' && arrive)) return json({ error: 'method_not_allowed' }, 405);
+  if (req.method === 'GET') return vapid ? json({ publicKey: vapid.publicKey }) : json({ error: 'not_configured' }, 503);
+  if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
   if (!vapid) return json({ error: 'not_configured' }, 503);
 
   const base = (env.get('SUPABASE_URL') ?? '').replace(/\\/$/, '');
@@ -429,36 +434,8 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
 
   let notes: Note[];
   let subs: Sub[];
-  let logIt = body.test !== true;
-  if (arrive) {
-    // iPhone のショートカット（店に着いたら）：合言葉で本人を確かめ、その人の端末だけに送る
-    if (!(arrive in SHOP_NAMES)) return json({ error: 'unknown_shop', shops: Object.keys(SHOP_NAMES) }, 400);
-    const kind = arrive as ShopKind;
-    const secret = q.get('key') ?? '';
-    if (!/^[0-9a-f]{64}$/.test(secret)) return json({ error: 'unauthorized' }, 401);
-    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)))].map((b) => b.toString(16).padStart(2, '0')).join('');
-    const owner = await rest<{ user_id: string }[]>(\`arrive_keys?select=user_id&key_hash=eq.\${hash}\`);
-    const userId = owner[0]?.user_id;
-    if (!userId) return json({ error: 'unauthorized' }, 401);
-    subs = await rest<Sub[]>(\`push_subscriptions?select=\${subCols}&user_id=eq.\${encodeURIComponent(userId)}\`);
-    if (subs.length === 0) return json({ sent: 0, reason: 'no_device' });
-    let payload: Payload | null;
-    if (q.get('test') === '1') {
-      payload = { title: \`🛒 \${SHOP_NAMES[kind]}に着きました（テスト）\`, body: '本番では、準備リストで「買う」にした物のうち、この店で買えそうな物をお知らせします。', tag: \`arrive-\${kind}\`, url: './?view=prep' };
-      logIt = false;
-    } else {
-      const mine = await rest<Member[]>(\`schedule_members?select=*&user_id=eq.\${encodeURIComponent(userId)}\`);
-      const sids = [...new Set(mine.map((m) => m.schedule_id))];
-      const rows = sids.length ? await rest<PrepRow[]>(\`schedule_entries?select=schedule_id,id,data&kind=eq.prep&deleted=eq.false&schedule_id=in.\${inList(sids)}\`) : [];
-      payload = arrivePayload(kind, rows, userId, mine);
-    }
-    if (!payload) return json({ sent: 0, reason: 'nothing' });
-    // 同じ店の種類は30分に1回まで（出入りで何度も鳴らないように）
-    const key = \`a:\${kind}:\${Math.floor(now.getTime() / 1_800_000)}\`;
-    const log = logIt ? await rest<{ subscription_id: string }[]>(\`push_log?select=subscription_id&key=eq.\${encodeURIComponent(key)}&subscription_id=in.\${inList(subs.map((s) => s.id))}\`) : [];
-    const sentTo = new Set(log.map((l) => l.subscription_id));
-    notes = subs.filter((s) => !sentTo.has(s.id)).map((sub) => ({ sub, key, ttl: 1800, payload: payload! }));
-  } else if (body.test === true) {
+  const logIt = body.test !== true;
+  if (body.test === true) {
     // 画面からのテスト：ログインのトークンで本人を確かめ、その人の端末だけに送る
     if (!bearer || isServer) return json({ error: 'unauthorized' }, 401);
     const u = await deps.fetch(\`\${base}/auth/v1/user\`, { headers: { apikey: key, Authorization: \`Bearer \${bearer}\` } });
@@ -506,7 +483,7 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   }
   if (done.length && logIt) await rest('push_log', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(done) });
   if (gone.size) await rest(\`push_subscriptions?id=in.\${inList([...gone])}\`, { method: 'DELETE' });
-  if (!arrive && body.test !== true && now.getUTCMinutes() === 0) await rest('rpc/prune_push_log', { method: 'POST', body: '{}' }).catch(() => {});
+  if (body.test !== true && now.getUTCMinutes() === 0) await rest('rpc/prune_push_log', { method: 'POST', body: '{}' }).catch(() => {});
   return json({ sent, failed, removed: gone.size });
 }
 
