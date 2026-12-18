@@ -1,12 +1,14 @@
 // オフライン対応：開いたファイルを保存しておき、電波が無いときはそれを使う（ネット優先）
 // 通知：サーバー（push-reminders）から届いたら必ず表示する（iPhone は表示しないと通知の許可が取り消される）
-const VERSION = 'sd-v84';
+const VERSION = 'sd-v89';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
+  // 動く背景の動画は iPhone が少しずつ（Range で）読むので、ここを通さずそのまま読ませる（電波が無いときは止まった絵になる）
+  if (e.request.headers.has('range') || e.request.destination === 'video' || /\.mp4($|\?)/.test(e.request.url)) return;
   e.respondWith(
     fetch(e.request)
       .then((res) => { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); return res; })
