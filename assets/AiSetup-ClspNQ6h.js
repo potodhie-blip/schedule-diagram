@@ -1,4 +1,4 @@
-import{n as e,t}from"./index-2w7aQzEl.js";import{CopyBox as n}from"./PushSetup-D1QVl-9J.js";var r=e(),i=`// 公開版のAI窓口（Supabase Edge Function / Deno）。1ファイルで完結（ダッシュボードの Editor に貼ってデプロイできる）。
+import{n as e,t}from"./index-BfbG2eJe.js";import{CopyBox as n}from"./PushSetup-CoOGQkiK.js";var r=e(),i=`// 公開版のAI窓口（Supabase Edge Function / Deno）。1ファイルで完結（ダッシュボードの Editor に貼ってデプロイできる）。
 // 画面から {prompt, images:[{media_type,data(base64)}]} を受け取り、Claude API に渡して {text} を返す。
 //
 // 料金を勝手に使われないための確かめ（すべてこの中で行う。「Verify JWT」はオフにする）：
