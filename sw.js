@@ -1,18 +1,31 @@
 // オフライン対応：開いたファイルを保存しておき、電波が無いときはそれを使う（ネット優先）
 // 通知：サーバー（push-reminders）から届いたら必ず表示する（iPhone は表示しないと通知の許可が取り消される）
-const VERSION = 'sd-v127';
+const VERSION = 'sd-v128';
+// スタンプ・記念日カードの絵は中身が変わらないので、版を上げても消さない別の入れ物に入れ、先にそちらを使う
+// （版を上げるたびに全部を取り直すと、電波の悪いときに絵が「？」になっていた）
+const MEDIA = 'sd-media-v1';
+const isMedia = (u) => /\/(stamp-anim|anniv-cards)\/[^/]+\.(webp|png|jpg)$/.test(u.pathname);
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION && k !== MEDIA).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   // 動く背景の動画は iPhone が少しずつ（Range で）読むので、ここを通さずそのまま読ませる（電波が無いときは止まった絵になる）
   if (e.request.headers.has('range') || e.request.destination === 'video' || /\.mp4($|\?)/.test(e.request.url)) return;
+  const u = new URL(e.request.url);
+  if (isMedia(u)) {
+    e.respondWith(caches.open(MEDIA).then((c) => c.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((res) => {
+      if (res.ok) c.put(e.request, res.clone());
+      return res;
+    }))));
+    return;
+  }
   e.respondWith(
     fetch(e.request)
-      .then((res) => { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); return res; })
-      .catch(() => caches.match(e.request).then((r) => r || caches.match('./index.html'))),
+      .then((res) => { const copy = res.clone(); if (res.ok) caches.open(VERSION).then((c) => c.put(e.request, copy)); return res; })
+      // 電波が無いとき：保存した物。画面（HTML）以外の絵などに index.html を返すと「？」になるので、画面のときだけ index.html
+      .catch(() => caches.match(e.request).then((r) => r || (e.request.mode === 'navigate' ? caches.match('./index.html') : Response.error()))),
   );
 });
 
